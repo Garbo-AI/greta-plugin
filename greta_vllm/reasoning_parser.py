@@ -4,7 +4,10 @@ An assistant round is one turn:
 ``<|ai|><|think|>reasoning<|text|>answer<|tool:call|>...<|tool:call|>...<|eot|>``.
 The chat template opens the round in the prompt (``<|ai|><|think|>`` with
 thinking, ``<|ai|><|text|>`` without), so generation starts inside a channel
-and ``<|eot|>`` closes the whole round.
+and ``<|eot|>`` closes the whole round. A round that leaves background calls
+running ends with ``<|wait|>`` instead (serve with it as a stop token; see
+serving/generation_config.json), and ``<|interrupted|>`` marks one the harness
+cut off. Both end the round here too.
 """
 
 from __future__ import annotations
@@ -34,9 +37,11 @@ class GretaReasoningParser(ReasoningParser):
     HUMAN = "<|human|>"
     CALL = "<|tool:call|>"
     RESPONSE = "<|tool:response|>"
-    # Markers that end the round: <|eot|> normally, the others if a stop was missed.
-    _END = (EOT, HUMAN, RESPONSE)
-    _markers = re.compile(r"<\|(?:think|text|ai|eot|human|tool:call|tool:response)\|>")
+    WAIT = "<|wait|>"
+    INTERRUPTED = "<|interrupted|>"
+    # Markers that end the round: <|eot|> or <|wait|> normally, the others if a stop was missed.
+    _END = (EOT, WAIT, INTERRUPTED, HUMAN, RESPONSE)
+    _markers = re.compile(r"<\|(?:think|text|ai|eot|wait|interrupted|human|tool:call|tool:response)\|>")
 
     def __init__(self, tokenizer, *args, chat_template_kwargs=None, **kwargs):
         super().__init__(tokenizer, *args, **kwargs)

@@ -1,13 +1,15 @@
 """vLLM tool parser for Greta's marker-based tool-call format.
 
 All calls of an assistant round share one turn:
-``<|ai|><|think|>...<|text|>...<|tool:call|><|tool:name|>name<|tool:params|>...<|tool:call|>...<|eot|>``.
+``<|ai|><|think|>...<|text|>...<|tool:call|><|tool:name|>name<|tool:id|>id<|tool:params|>...<|tool:call|>...<|eot|>``.
 A call runs until the next channel marker (``<|tool:call|>``, ``<|text|>``,
-``<|think|>``) or the end of the round. Each parameter is delimited by
+``<|think|>``) or the end of the round (``<|eot|>``, or ``<|wait|>`` when the
+round leaves background calls running). Each parameter is delimited by
 ``<|tool:param|>``, ``<|tool:param:name|>`` and ``<|tool:param:value|>``.
 Values emitted by the template are either raw strings or JSON values, so
-parsing tries JSON first and falls back to a string. The template writes no
-call ids; a legacy textual ``<|tool:id|>`` is still accepted.
+parsing tries JSON first and falls back to a string. The model writes the call
+id after ``<|tool:id|>`` (it may refer to it later, e.g. to check on a job), so
+that id is kept; one is generated only for calls written without it.
 """
 
 from __future__ import annotations
@@ -45,8 +47,8 @@ class GretaToolParser(ToolParser):
     PARAM_VALUE = "<|tool:param:value|>"
     EOT = "<|eot|>"
     # Channel markers of a round. Everything after an end marker is ignored.
-    _channels = re.compile(r"<\|(?:think|text|ai|eot|human|tool:call|tool:response)\|>")
-    _END = ("<|eot|>", "<|human|>", "<|tool:response|>")
+    _channels = re.compile(r"<\|(?:think|text|ai|eot|wait|interrupted|human|tool:call|tool:response)\|>")
+    _END = ("<|eot|>", "<|wait|>", "<|interrupted|>", "<|human|>", "<|tool:response|>")
 
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
         super().__init__(tokenizer, tools)
@@ -101,7 +103,9 @@ class GretaToolParser(ToolParser):
             "id": call_id,
             "arguments": arguments,
             # A name is final once a later marker follows it.
-            "name_done": name_end < len(block),
+            # Name and id are final once <|tool:params|> follows them (an id is still
+            # being written while only <|tool:id|> has appeared).
+            "name_done": params_pos >= 0,
         }
 
     def _parse(self, output: str, ended: bool = False) -> tuple[str, list[dict[str, Any]], str]:

@@ -38,11 +38,15 @@
     "<|tool:param:type|>",
     "<|tool:param:description|>",
     "<|tool:param:enum|>",
-    "<|tool:param:value|>"
+    "<|tool:param:value|>",
+    "<|wait|>",
+    "<|interrupted|>",
+    "<|tool:id|>",
+    "<|autonomous|>"
   ],
   "is_local": true,
   "local_files_only": false,
-  "model_max_length": 32768,
+  "model_max_length": 131072,
   "pad_token": "<|pad|>",
   "padding_side": "left",
   "tokenizer_class": "TokenizersBackend"
