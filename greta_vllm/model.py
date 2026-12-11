@@ -1,11 +1,3 @@
-"""Native vLLM 0.30.0 Greta implementation (single GPU).
-
-The backbone is compiled with torch.compile and runs under CUDA graphs. The
-dynamic convolution is the custom op ``vllm::greta_dynamic_conv``; it is one of
-vLLM's splitting ops (registered by ``greta_vllm.register``), so mixed
-prefill/decode batches run it eagerly between piecewise graphs, while
-decode-only batches capture it inside a full graph.
-"""
 from collections.abc import Iterable
 from copy import copy
 
@@ -36,6 +28,7 @@ from .conv import metadata_to_batch, packed_dynamic_conv
 from .triton_conv import packed_dynamic_conv_triton, supports as triton_supports
 
 CONV_OP = 'vllm::greta_dynamic_conv'
+FIRST_UNASSIGNED_TOKEN_ID = 65039
 
 
 def validate_config(vllm_config):
@@ -102,8 +95,6 @@ class GretaConv(nn.Module, MambaBase):
 
     @property
     def mamba_type(self):
-        # Reuse scheduler metadata and cache allocation, NOT the fixed-weight
-        # short-convolution operator: Greta generates new filters at every token.
         return MambaAttentionBackendEnum.SHORT_CONV
 
     def get_state_shape(self):
@@ -113,7 +104,6 @@ class GretaConv(nn.Module, MambaBase):
         return GretaForCausalLM.get_mamba_state_dtype_from_config(self.vllm_config)
 
     def forward(self, hidden_states, positions):
-        # Projections stay in the compiled graph; only the stateful part is the op.
         n = hidden_states.shape[0]
         x = self.in_proj(hidden_states)
         gate = self.gate_proj(hidden_states)
@@ -124,13 +114,8 @@ class GretaConv(nn.Module, MambaBase):
         return self.out_proj(mixed)
 
     def _batch(self, metadata, positions, tokens):
-        """Packed-batch tensors (starts, seq_idx, slots, initial, n) for the kernels.
-
-        Uses device tensors and shapes only, so a decode-only step is graph-capturable.
-        """
         device = positions.device
         if metadata is None:
-            # Profile/warmup: one request without history, written to a scratch slot.
             starts = torch.arange(2, device=device, dtype=torch.int32) * tokens
             seq_idx = torch.zeros(tokens, device=device, dtype=torch.int32)
             slots = torch.zeros(1, device=device, dtype=torch.int32)
@@ -185,7 +170,6 @@ direct_register_custom_op(
 class GretaPagedAttention(GretaAttention):
     def __init__(self, config, layer_idx, layer_type, vllm_config, prefix):
         super().__init__(config, layer_idx, layer_type)
-        # Prevent the model-level sliding_window from truncating FULL layers.
         cache = copy(vllm_config.cache_config)
         cache.sliding_window = None
         self.attn = Attention(
@@ -301,7 +285,10 @@ class GretaForCausalLM(nn.Module, HasInnerState, IsHybrid):
     def compute_logits(self, hidden_states):
         logits = self.lm_head(hidden_states).float()
         cap = self.config.logit_soft_cap
-        return logits if cap is None else float(cap) * torch.tanh(logits / float(cap))
+        if cap is not None:
+            logits = float(cap) * torch.tanh(logits / float(cap))
+        logits[..., FIRST_UNASSIGNED_TOKEN_ID:] = -torch.inf
+        return logits
 
     @torch.no_grad()
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -323,8 +310,6 @@ class GretaForCausalLM(nn.Module, HasInnerState, IsHybrid):
             loaded.add(name)
         if tied_source is not None:
             loaded.update(('lm_head.weight', 'model.embed_tokens.weight'))
-        # Legacy raw checkpoints may omit RoPE buffers; constructor computes them.
-        # Learned tensors must never be silently left uninitialized.
         missing = set(dict(self.named_parameters())) - loaded
         if missing:
             raise ValueError(f'Missing Greta checkpoint parameters: {sorted(missing)}')

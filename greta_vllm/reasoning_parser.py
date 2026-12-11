@@ -1,15 +1,3 @@
-"""vLLM reasoning parser for Greta's round-based think markers.
-
-An assistant round is one turn:
-``<|ai|><|think|>reasoning<|text|>answer<|tool:call|>...<|tool:call|>...<|eot|>``.
-The chat template opens the round in the prompt (``<|ai|><|think|>`` with
-thinking, ``<|ai|><|text|>`` without), so generation starts inside a channel
-and ``<|eot|>`` closes the whole round. A round that leaves background calls
-running ends with ``<|wait|>`` instead (serve with it as a stop token; see
-serving/generation_config.json), and ``<|interrupted|>`` marks one the harness
-cut off. Both end the round here too.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -23,13 +11,6 @@ from vllm.reasoning import ReasoningParser, ReasoningParserManager
 
 
 class GretaReasoningParser(ReasoningParser):
-    """Route ``<|think|>`` segments of a round to vLLM's reasoning field.
-
-    Text and tool-call segments go to content. ``<|tool:call|>`` markers are
-    kept in the content for the tool parser, and so is a ``<|text|>`` that
-    follows a call, since it ends that call's last parameter value.
-    """
-
     THINK = "<|think|>"
     EOT = "<|eot|>"
     TEXT = "<|text|>"
@@ -38,15 +19,14 @@ class GretaReasoningParser(ReasoningParser):
     CALL = "<|tool:call|>"
     RESPONSE = "<|tool:response|>"
     WAIT = "<|wait|>"
+    REFLECT = "<|reflect|>"
     INTERRUPTED = "<|interrupted|>"
-    # Markers that end the round: <|eot|> or <|wait|> normally, the others if a stop was missed.
     _END = (EOT, WAIT, INTERRUPTED, HUMAN, RESPONSE)
-    _markers = re.compile(r"<\|(?:think|text|ai|eot|wait|interrupted|human|tool:call|tool:response)\|>")
+    _markers = re.compile(r"<\|(?:think|reflect|text|ai|eot|wait|interrupted|human|tool:call|tool:response)\|>")
 
     def __init__(self, tokenizer, *args, chat_template_kwargs=None, **kwargs):
         super().__init__(tokenizer, *args, **kwargs)
-        # vLLM passes the request's kwargs merged with --default-chat-template-kwargs.
-        # The template defaults to enable_thinking=True.
+        
         options = chat_template_kwargs or {}
         self._initial_mode = "think" if options.get("enable_thinking", True) else "text"
 
@@ -58,6 +38,9 @@ class GretaReasoningParser(ReasoningParser):
         options = getattr(request, "chat_template_kwargs", None) or {}
         if "enable_thinking" in options:
             self._initial_mode = "think" if options["enable_thinking"] else "text"
+        if getattr(request, "continue_final_message", False):
+            
+            self._initial_mode = "text"
         return request
 
     def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
@@ -76,8 +59,7 @@ class GretaReasoningParser(ReasoningParser):
         return self.TEXT
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
-        # The latest channel marker decides; works on the prompt (which ends in
-        # <|think|> or <|text|>) as well as on generated ids alone.
+        
         think = self._id(self.THINK)
         ends = {self._id(t) for t in (self.TEXT, self.CALL, *self._END)}
         for token in reversed(input_ids):
@@ -88,8 +70,7 @@ class GretaReasoningParser(ReasoningParser):
         return self._initial_mode == "text"
 
     def is_reasoning_end_streaming(self, input_ids: Sequence[int], delta_ids) -> bool:
-        # Hand over to the content phase only once the answer has a non-blank token: after
-        # the hand-over vLLM streams raw text, and the token after <|text|> is a lone space.
+        
         if not self.is_reasoning_end(input_ids):
             return False
         markers = {self._id(t) for t in (self.TEXT, self.CALL, *self._END)}
@@ -100,6 +81,7 @@ class GretaReasoningParser(ReasoningParser):
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         think, text, call, ai = (self._id(t) for t in (self.THINK, self.TEXT, self.CALL, self.AI))
+        reflect = self._id(self.REFLECT)
         ends = {self._id(t) for t in self._END}
         mode, called = self._initial_mode, False
         result = []
@@ -115,12 +97,13 @@ class GretaReasoningParser(ReasoningParser):
             elif token == call:
                 mode, called = "text", True
                 result.append(token)
-            elif token != ai and mode == "text":
+            elif token not in (ai, reflect) and mode == "text":
                 result.append(token)
         return result
 
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
         think, text, call = (self._id(t) for t in (self.THINK, self.TEXT, self.CALL))
+        reflect = self._id(self.REFLECT)
         ends = {self._id(t) for t in self._END}
         mode, count = self._initial_mode, 0
         for token in token_ids:
@@ -130,7 +113,7 @@ class GretaReasoningParser(ReasoningParser):
                 mode = "think"
             elif token in (text, call):
                 mode = "text"
-            elif mode == "think":
+            elif mode == "think" and token != reflect:
                 count += 1
         return count
 
@@ -160,7 +143,7 @@ class GretaReasoningParser(ReasoningParser):
                 content.append(marker)
         else:
             (reasoning if mode == "think" else content).append(output[offset:])
-        # The tokenizer starts text after a special token with a space token.
+        
         return "".join(reasoning).lstrip() or None, "".join(content).lstrip() or None
 
     def extract_reasoning(self, model_output: str, request):

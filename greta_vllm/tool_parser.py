@@ -1,17 +1,3 @@
-"""vLLM tool parser for Greta's marker-based tool-call format.
-
-All calls of an assistant round share one turn:
-``<|ai|><|think|>...<|text|>...<|tool:call|><|tool:name|>name<|tool:id|>id<|tool:params|>...<|tool:call|>...<|eot|>``.
-A call runs until the next channel marker (``<|tool:call|>``, ``<|text|>``,
-``<|think|>``) or the end of the round (``<|eot|>``, or ``<|wait|>`` when the
-round leaves background calls running). Each parameter is delimited by
-``<|tool:param|>``, ``<|tool:param:name|>`` and ``<|tool:param:value|>``.
-Values emitted by the template are either raw strings or JSON values, so
-parsing tries JSON first and falls back to a string. The model writes the call
-id after ``<|tool:id|>`` (it may refer to it later, e.g. to check on a job), so
-that id is kept; one is generated only for calls written without it.
-"""
-
 from __future__ import annotations
 
 import json
@@ -46,8 +32,8 @@ class GretaToolParser(ToolParser):
     PARAM_NAME = "<|tool:param:name|>"
     PARAM_VALUE = "<|tool:param:value|>"
     EOT = "<|eot|>"
-    # Channel markers of a round. Everything after an end marker is ignored.
-    _channels = re.compile(r"<\|(?:think|text|ai|eot|wait|interrupted|human|tool:call|tool:response)\|>")
+    
+    _channels = re.compile(r"<\|(?:think|reflect|text|ai|eot|wait|interrupted|human|tool:call|tool:response)\|>")
     _END = ("<|eot|>", "<|wait|>", "<|interrupted|>", "<|human|>", "<|tool:response|>")
 
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
@@ -59,20 +45,46 @@ class GretaToolParser(ToolParser):
     def adjust_request(self, request: ChatCompletionRequest | ResponsesRequest):
         request = super().adjust_request(request)
         if request.tools and request.tool_choice != "none":
-            # Greta's markers are special tokens. Dropping them before this
-            # parser runs makes the output impossible to disambiguate.
             request.skip_special_tokens = False
         return request
 
     @staticmethod
-    def _value(raw: str) -> Any:
+    def _reject_constant(name: str) -> None:
+        raise ValueError(name)
+
+    @classmethod
+    def _value(cls, raw: str, declared_type: Any = None) -> Any:
         raw = raw.strip()
         if not raw:
             return ""
         try:
-            return json.loads(raw)
-        except (TypeError, ValueError):
+            value = json.loads(raw, parse_constant=cls._reject_constant)
+        except (TypeError, ValueError, RecursionError):
             return raw
+        
+        return raw if declared_type == "string" and not isinstance(value, str) else value
+
+    @staticmethod
+    def _dumps(arguments: dict[str, Any]) -> str:
+        encoded = json.dumps(arguments, ensure_ascii=False)
+        try:
+            encoded.encode("utf-8")
+        except UnicodeEncodeError:
+            encoded = json.dumps(arguments, ensure_ascii=True)
+        return encoded
+
+    def _declared_types(self, name: str) -> dict[str, Any]:
+        for tool in self.tools or []:
+            function = getattr(tool, "function", tool)
+            if getattr(function, "name", None) == name:
+                properties = (getattr(function, "parameters", None) or {}).get("properties")
+                if isinstance(properties, dict):
+                    return {k: v.get("type") for k, v in properties.items() if isinstance(v, dict)}
+        return {}
+
+    @staticmethod
+    def _field(text: str) -> str:
+        return text.split("<|", 1)[0].strip()
 
     def _parse_call(self, block: str) -> dict[str, Any] | None:
         name_start = block.find(self.NAME)
@@ -82,40 +94,34 @@ class GretaToolParser(ToolParser):
         id_pos = block.find(self.ID, name_start)
         params_pos = block.find(self.PARAMS, name_start)
         name_end = min([p for p in (id_pos, params_pos) if p >= 0], default=len(block))
-        name = block[name_start:name_end].strip()
+        name = self._field(block[name_start:name_end])
         if not name:
             return None
         call_id = ""
         if id_pos >= 0 and (params_pos < 0 or id_pos < params_pos):
-            call_id = block[id_pos + len(self.ID) : params_pos if params_pos >= 0 else len(block)].strip()
+            call_id = self._field(block[id_pos + len(self.ID) : params_pos if params_pos >= 0 else len(block)])
         params = block[params_pos + len(self.PARAMS) :] if params_pos >= 0 else ""
+        declared = self._declared_types(name)
         arguments: dict[str, Any] = {}
         for raw_param in params.split(self.PARAM):
-            if self.PARAM_NAME not in raw_param or self.PARAM_VALUE not in raw_param:
+            nstart = raw_param.find(self.PARAM_NAME)
+            if nstart < 0:
                 continue
-            nstart = raw_param.index(self.PARAM_NAME) + len(self.PARAM_NAME)
-            vpos = raw_param.index(self.PARAM_VALUE, nstart)
+            nstart += len(self.PARAM_NAME)
+            vpos = raw_param.find(self.PARAM_VALUE, nstart)
+            if vpos < 0:
+                continue
             pname = raw_param[nstart:vpos].strip()
             if pname:
-                arguments[pname] = self._value(raw_param[vpos + len(self.PARAM_VALUE) :])
+                arguments[pname] = self._value(raw_param[vpos + len(self.PARAM_VALUE) :], declared.get(pname))
         return {
             "name": name,
             "id": call_id,
             "arguments": arguments,
-            # A name is final once a later marker follows it.
-            # Name and id are final once <|tool:params|> follows them (an id is still
-            # being written while only <|tool:id|> has appeared).
             "name_done": params_pos >= 0,
         }
 
     def _parse(self, output: str, ended: bool = False) -> tuple[str, list[dict[str, Any]], str]:
-        """Split a round into (content, calls, reasoning).
-
-        The input is either the reasoning parser's content (text and call
-        segments) or raw output starting in the text channel. ``ended`` marks
-        the last call closed even without a following marker (stream finished).
-        Each call carries ``closed``: its arguments can no longer change.
-        """
         content: list[str] = []
         reasoning: list[str] = []
         calls: list[dict[str, Any]] = []
@@ -145,17 +151,16 @@ class GretaToolParser(ToolParser):
                 mode = "think"
             elif marker == "<|text|>":
                 mode = "text"
-            # <|ai|> keeps the current channel.
         return "".join(content).strip(), calls, "".join(reasoning)
 
-    @staticmethod
-    def _tool_call(call: dict[str, Any], call_id: str | None = None) -> ToolCall:
+    @classmethod
+    def _tool_call(cls, call: dict[str, Any], call_id: str | None = None) -> ToolCall:
         return ToolCall(
             id=call_id or call.get("id") or make_tool_call_id(),
             type="function",
             function=FunctionCall(
                 name=call["name"],
-                arguments=json.dumps(call.get("arguments", {}), ensure_ascii=False),
+                arguments=cls._dumps(call.get("arguments", {})),
             ),
         )
 
@@ -177,7 +182,6 @@ class GretaToolParser(ToolParser):
         delta_token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> DeltaMessage | None:
-        # The round's <|eot|> is the EOS token and usually not in the text.
         end_ids = {self.vocab.get(t) for t in self._END}
         ended = any(t in end_ids for t in delta_token_ids)
         content, calls, reasoning = self._parse(current_text, ended=ended)
@@ -196,10 +200,9 @@ class GretaToolParser(ToolParser):
                     function=DeltaFunctionCall(name=call["name"]).model_dump(exclude_none=True),
                 ))
             self.prev_tool_call_arr[i]["arguments"] = call["arguments"]
-            # Raw string values may still grow, so a call's arguments are sent
-            # once it is closed by the next marker or the end of the round.
+            
             if call["closed"] and not self._streamed_calls[i]["args"]:
-                encoded = json.dumps(call["arguments"], ensure_ascii=False)
+                encoded = self._dumps(call["arguments"])
                 self._streamed_calls[i]["args"] = encoded
                 self.streamed_args_for_tool[i] = encoded
                 deltas.append(DeltaToolCall(

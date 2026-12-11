@@ -1,9 +1,16 @@
 {%- if enable_thinking is not defined %}
     {%- set enable_thinking = true %}
 {%- endif %}
-{%- if keep_reasoning_in_history is not defined %}
-    {%- set keep_reasoning_in_history = true %}
-{%- endif %}
+
+{%- macro esc(value) -%}
+    {%- set acc = namespace(s=value) -%}
+    {%- if '<|' in acc.s -%}
+        {%- for t in ['bos', 'eos', 'pad', 'system', 'meta', 'eot', 'human', 'ai', 'text', 'speech', 'look', 'think', 'plan', 'reflect', 'document', 'context', 'schema', 'policy', 'embed', 'memory', 'tool', 'tool:response', 'tool:result', 'tool:call', 'tool:definition', 'tool:name', 'tool:description', 'tool:strict', 'tool:params', 'tool:params:type', 'tool:params:group', 'tool:params:oneof', 'tool:params:anyof', 'tool:params:required', 'tool:param', 'tool:param:name', 'tool:param:type', 'tool:param:description', 'tool:param:enum', 'tool:param:value', 'wait', 'interrupted', 'tool:id', 'autonomous'] -%}
+            {%- set acc.s = acc.s | replace('<|' ~ t ~ '|>', '< |' ~ t ~ '|>') -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {{- acc.s -}}
+{%- endmacro -%}
 
 {%- macro render_content(content) -%}
     {%- if content is string -%}
@@ -25,15 +32,15 @@
 
 {%- macro render_properties(properties) -%}
     {%- for pname, p in properties.items() -%}
-        {{- '<|tool:param|><|tool:param:name|>' + pname | trim -}}
+        {{- '<|tool:param|><|tool:param:name|>' + esc(pname | trim) -}}
         {%- if p.type is defined and p.type is string -%}
-            {{- '<|tool:param:type|>' + p.type | trim -}}
+            {{- '<|tool:param:type|>' + esc(p.type | trim) -}}
         {%- endif -%}
         {%- if p.description is defined and p.description is string -%}
-            {{- '<|tool:param:description|>' + p.description | trim -}}
+            {{- '<|tool:param:description|>' + esc(p.description | trim) -}}
         {%- endif -%}
         {%- if p.enum is defined and p.enum is sequence and p.enum is not string and p.enum is not mapping -%}
-            {{- '<|tool:param:enum|>' + (p.enum | tojson) -}}
+            {{- '<|tool:param:enum|>' + esc(p.enum | tojson) -}}
         {%- endif -%}
     {%- endfor -%}
 {%- endmacro -%}
@@ -54,9 +61,9 @@
     {%- if entry.type is defined and entry.type == 'function' -%}
         {%- set fn = entry.function if entry.function is defined else entry -%}
         {%- if fn.name is defined and fn.name -%}
-            {{- '<|tool:definition|><|tool:name|>' + fn.name | trim -}}
+            {{- '<|tool:definition|><|tool:name|>' + esc(fn.name | trim) -}}
             {%- if fn.description is defined and fn.description is string -%}
-                {{- '<|tool:description|>' + fn.description | trim -}}
+                {{- '<|tool:description|>' + esc(fn.description | trim) -}}
             {%- endif -%}
             {%- if fn.strict is defined and fn.strict is boolean -%}
                 {{- '<|tool:strict|>' + ('true' if fn.strict else 'false') -}}
@@ -71,7 +78,7 @@
                 {%- if has_props or has_oneof or has_anyof -%}
                     {{- '<|tool:params|>' -}}
                     {%- if params.type is defined and params.type is string -%}
-                        {{- '<|tool:params:type|>' + params.type | trim -}}
+                        {{- '<|tool:params:type|>' + esc(params.type | trim) -}}
                     {%- endif -%}
                     {%- if has_props -%}
                         {{- render_properties(params.properties) -}}
@@ -82,7 +89,7 @@
                     {%- endif -%}
                 {%- endif -%}
                 {%- if params.required is defined and params.required is sequence and params.required is not string -%}
-                    {{- '<|tool:params:required|>' + (params.required | tojson) -}}
+                    {{- '<|tool:params:required|>' + esc(params.required | tojson) -}}
                 {%- endif -%}
             {%- endif -%}
             {{- '<|eot|>' -}}
@@ -102,30 +109,30 @@
     {%- if args is not mapping -%}
         {{- raise_exception('Tool call arguments for "' + fn.name + '" must be a dict.') -}}
     {%- endif -%}
-    {{- '<|tool:call|><|tool:name|>' + fn.name | trim -}}
+    {{- '<|tool:call|><|tool:name|>' + esc(fn.name | trim) -}}
     {%- if call.id is defined and call.id -%}
-        {{- '<|tool:id|>' + call.id | trim -}}
+        {{- '<|tool:id|>' + esc(call.id | trim) -}}
     {%- endif -%}
     {{- '<|tool:params|>' -}}
     {%- for aname, avalue in args.items() -%}
-        {{- '<|tool:param|><|tool:param:name|>' + aname | trim -}}
+        {{- '<|tool:param|><|tool:param:name|>' + esc(aname | trim) -}}
         {%- if avalue is string -%}
-            {{- '<|tool:param:value|>' + avalue | trim -}}
+            {{- '<|tool:param:value|>' + esc(avalue | trim) -}}
         {%- else -%}
-            {{- '<|tool:param:value|>' + (avalue | tojson) -}}
+            {{- '<|tool:param:value|>' + esc(avalue | tojson) -}}
         {%- endif -%}
     {%- endfor -%}
 {%- endmacro -%}
 
 {%- macro render_tool_response(name, call_id, content) -%}
-    {{- '<|tool:response|><|tool:name|>' + name | trim -}}
+    {{- '<|tool:response|><|tool:name|>' + esc(name | trim) -}}
     {%- if call_id -%}
-        {{- '<|tool:id|>' + call_id | trim -}}
+        {{- '<|tool:id|>' + esc(call_id | trim) -}}
     {%- endif -%}
     {%- if content is string -%}
-        {{- '<|tool:result|>' + content | trim -}}
+        {{- '<|tool:result|>' + esc(content | trim) -}}
     {%- else -%}
-        {{- '<|tool:result|>' + (content | tojson) -}}
+        {{- '<|tool:result|>' + esc(content | tojson) -}}
     {%- endif -%}
     {{- '<|eot|>' -}}
 {%- endmacro -%}
@@ -153,7 +160,7 @@
 
 {%- for message in messages %}
     {%- set role = message.role %}
-    {%- set text = render_content(message.content) | trim %}
+    {%- set text = esc(render_content(message.content)) | trim %}
     {%- if ns.tools and not ns.tools_written and not has_system.found and role not in ['autonomous', 'tools'] %}
         {%- for entry in ns.tools %}
             {{- render_tool_def(entry) }}
@@ -167,21 +174,22 @@
             {%- set reasoning = text %}
             {%- set text = '' %}
         {%- elif message.reasoning_content is defined and message.reasoning_content %}
-            {%- set reasoning = render_content(message.reasoning_content) | trim %}
+            {%- set reasoning = esc(render_content(message.reasoning_content)) | trim %}
         {%- elif message.reasoning is defined and message.reasoning %}
-            {%- set reasoning = render_content(message.reasoning) | trim %}
+            {%- set reasoning = esc(render_content(message.reasoning)) | trim %}
         {%- elif message.thinking is defined and message.thinking %}
-            {%- set reasoning = render_content(message.thinking) | trim %}
+            {%- set reasoning = esc(render_content(message.thinking)) | trim %}
         {%- endif %}
         {%- set calls = message.tool_calls if message.tool_calls is defined and message.tool_calls else [] %}
-        {%- set show_reasoning = reasoning and (keep_reasoning_in_history or loop.last) %}
+        {%- set show_reasoning = reasoning %}
         {%- if show_reasoning or text or calls %}
             {%- if not ns.in_round %}
                 {{- '<|ai|>' }}
                 {%- set ns.in_round = true %}
             {%- endif %}
             {%- if show_reasoning %}
-                {{- '<|think|>' + reasoning }}
+                {%- set cut_off = not text and not calls and loop.nextitem is defined and loop.nextitem.role == 'interrupted' %}
+                {{- '<|think|>' + reasoning + ('' if cut_off else '<|reflect|>') }}
             {%- endif %}
             {%- if text %}
                 {{- '<|text|>' + text }}

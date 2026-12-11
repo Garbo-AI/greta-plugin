@@ -2,7 +2,7 @@
 
 Current plugins:
 vLLM: 0.30.0
-Huggingface Transformers: 5.18.0
+Huggingface Transformers: 5.17.0
 
 ## Install
 
@@ -42,9 +42,10 @@ CUDA_VISIBLE_DEVICES=1 VLLM_PLUGINS=greta vllm serve garboab/Greta-3b-Preview \
   --chat-template /path/to/code/chat_template.jinja \
   --reasoning-parser greta \
   --reasoning-parser-plugin /path/to/code/greta_vllm/reasoning_parser.py \
+  --generation-config /path/to/code/serving \
   --max-num-batched-tokens 1024 \
   --max-num-seqs 8 \
-  --port 1337 \
+  --port 1337
 ```
 
 
